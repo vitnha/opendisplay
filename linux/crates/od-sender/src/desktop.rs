@@ -62,9 +62,13 @@ impl FromStr for ScalePolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct DesktopOptions {
     pub scale: ScalePolicy,
+    /// Receiver native sizes mapped to the size the output is created at,
+    /// first match wins. Empty (the default) is passthrough: the receiver's
+    /// pixels go through unchanged.
+    pub resolution_map: Vec<ResolutionMap>,
     /// `--max-fps`: lowers the stream rate below the receiver's panel rate.
     pub max_fps: Option<f32>,
 }
@@ -191,7 +195,7 @@ impl fmt::Display for DesktopPlan {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Size {
+pub struct Size {
     w: u32,
     h: u32,
 }
@@ -204,6 +208,54 @@ impl Size {
     fn macroblocks(self) -> u64 {
         u64::from(self.w.div_ceil(16)) * u64::from(self.h.div_ceil(16))
     }
+
+    /// Parses `WxH` pixel dimensions, e.g. `2732x2048`. Both axes must be
+    /// at least 2, the minimum the sender accepts anywhere.
+    fn parse(text: &str) -> Option<Self> {
+        let (w, h) = text.split_once('x')?;
+        let w: u32 = w.trim().parse().ok()?;
+        let h: u32 = h.trim().parse().ok()?;
+        (w >= 2 && h >= 2).then_some(Self { w, h })
+    }
+}
+
+/// A receiver's native pixel size mapped to the size the output is created
+/// at. First match wins; an unmatched size passes through unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolutionMap {
+    pub native: Size,
+    pub presentable: Size,
+}
+
+impl ResolutionMap {
+    /// Parses one `native`/`presentable` pair of `WxH` strings.
+    pub fn parse(native: &str, presentable: &str) -> Result<Self, String> {
+        Ok(Self {
+            native: Size::parse(native)
+                .ok_or_else(|| format!("native {native:?}: expected WxH, e.g. 2732x2048"))?,
+            presentable: Size::parse(presentable).ok_or_else(|| {
+                format!("presentable {presentable:?}: expected WxH, e.g. 1440x1080")
+            })?,
+        })
+    }
+}
+
+/// Parses `--resolution-map` values of the form
+/// `NATIVExH=PRESENTABLExH`, e.g. `2732x2048=1440x1080`, in order.
+pub fn parse_resolution_maps(values: &[String]) -> anyhow::Result<Vec<ResolutionMap>> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, value)| {
+            let (native, presentable) = value.split_once('=').ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--resolution-map {i}: expected NATIVExH=PRESENTABLExH, e.g. 2732x2048=1440x1080"
+                )
+            })?;
+            ResolutionMap::parse(native, presentable)
+                .map_err(|e| anyhow::anyhow!("--resolution-map {i}: {e}"))
+        })
+        .collect()
 }
 
 fn even(v: u32) -> u32 {
@@ -259,16 +311,28 @@ pub fn plan(hello: &Hello, opts: &DesktopOptions) -> Result<DesktopPlan, PlanErr
         }
     };
 
-    let presentable = Size {
+    let native = Size {
         w: facts.pixels_wide,
         h: facts.pixels_high,
     };
+    // A configured mapping replaces the receiver's native pixels with the
+    // size the output is created at (e.g. an iPad Pro's 2732x2048 ->
+    // 1440x1080). First match wins; with no mappings this is the old
+    // passthrough.
+    let mapped = opts.resolution_map.iter().find(|m| m.native == native);
+    let presentable = mapped.map_or(native, |m| m.presentable);
     // The default desktop: pixels, scale, and whether it was asked for in a
     // way that must not be shrunk to the stream (the Mac's `explicit`).
     let (desktop, scale) = match opts.scale {
         ScalePolicy::Passthrough => (presentable, facts.scale),
         ScalePolicy::Fixed(s) => (presentable, s),
-        ScalePolicy::Mac => mac_desktop(&facts),
+        ScalePolicy::Mac => {
+            // The Mac rule reads the panel's points (or half its pixels);
+            // feed it the mapped raster and let it recompute the points from
+            // it. Without a mapping this is exactly the old behaviour.
+            let mapped_panel = mapped_panel_facts(&facts, mapped, native);
+            mac_desktop(mapped_panel.as_ref().unwrap_or(&facts))
+        }
     };
     let explicit = desktop.w > presentable.w || desktop.h > presentable.h;
 
@@ -342,6 +406,26 @@ fn mac_desktop(facts: &PanelFacts) -> (Size, f64) {
         },
         f64::from(scale),
     )
+}
+
+/// The panel facts the Mac policy should see: the mapped raster, with the
+/// points dropped because they describe the pre-mapping pixels. `None` when
+/// there is no mapping (or it maps to the same size), so the Mac reads the
+/// receiver's own facts, points included.
+fn mapped_panel_facts(
+    facts: &PanelFacts,
+    mapped: Option<&ResolutionMap>,
+    native: Size,
+) -> Option<PanelFacts> {
+    match mapped {
+        Some(m) if m.presentable != native => Some(PanelFacts {
+            pixels_wide: m.presentable.w,
+            pixels_high: m.presentable.h,
+            scale: facts.scale,
+            points: None,
+        }),
+        _ => None,
+    }
 }
 
 /// One `videoCaps` H.264 entry, or the legacy contract (`None`).
@@ -606,16 +690,31 @@ mod tests {
     fn opts(scale: ScalePolicy) -> DesktopOptions {
         DesktopOptions {
             scale,
+            resolution_map: Vec::new(),
+            max_fps: None,
+        }
+    }
+
+    /// Passthrough options with the given `native → presentable` entries.
+    fn mapped_opts(entries: &[(&str, &str)]) -> DesktopOptions {
+        DesktopOptions {
+            scale: ScalePolicy::Passthrough,
+            resolution_map: entries
+                .iter()
+                .map(|(native, presentable)| ResolutionMap::parse(native, presentable).unwrap())
+                .collect(),
             max_fps: None,
         }
     }
 
     const PASS: DesktopOptions = DesktopOptions {
         scale: ScalePolicy::Passthrough,
+        resolution_map: Vec::new(),
         max_fps: None,
     };
     const MAC: DesktopOptions = DesktopOptions {
         scale: ScalePolicy::Mac,
+        resolution_map: Vec::new(),
         max_fps: None,
     };
 
@@ -711,6 +810,78 @@ mod tests {
         let want = ((2732, 2048, 120, 2.0, false), (2732, 2048, 60));
         check("ipad", &h, &PASS, FactsSource::Panel, want);
         check("ipad", &h, &MAC, FactsSource::Panel, want);
+    }
+
+    #[test]
+    fn no_resolution_map_is_the_upstream_passthrough() {
+        // The default (empty map) must reproduce the pre-change output
+        // exactly: the iPad Pro passes its pixels through at scale 2.
+        let h = fixture!("ipad-pro-12.9");
+        let p = plan(&h, &PASS).unwrap();
+        assert_eq!(
+            (
+                p.output.width,
+                p.output.height,
+                p.stream.width,
+                p.stream.height
+            ),
+            (2732, 2048, 2732, 2048)
+        );
+        assert_eq!(p, plan(&h, &opts(ScalePolicy::Passthrough)).unwrap());
+    }
+
+    #[test]
+    fn ipad_resolution_map_sets_output_and_stream() {
+        let h = fixture!("ipad-pro-12.9");
+        let o = mapped_opts(&[("2732x2048", "1440x1080"), ("2048x2732", "1080x1440")]);
+        let p = plan(&h, &o).unwrap();
+        assert_eq!((p.output.width, p.output.height), (1440, 1080));
+        assert_eq!((p.stream.width, p.stream.height), (1440, 1080));
+        // The plan still reports the receiver's real pixels as the source.
+        assert_eq!((p.facts.pixels_wide, p.facts.pixels_high), (2732, 2048));
+    }
+
+    #[test]
+    fn ipad_resolution_map_swapped_orientation() {
+        let mut h = fixture!("ipad-pro-12.9");
+        let panel = h.panel.as_mut().unwrap();
+        panel.pixels_wide = Some(2048);
+        panel.pixels_high = Some(2732);
+        let o = mapped_opts(&[("2048x2732", "1080x1440")]);
+        let p = plan(&h, &o).unwrap();
+        assert_eq!((p.output.width, p.output.height), (1080, 1440));
+        assert_eq!((p.stream.width, p.stream.height), (1080, 1440));
+    }
+
+    #[test]
+    fn unmatched_resolution_size_passes_through() {
+        let h = fixture!("iphone-15-pro-landscape"); // 2556x1179
+        let o = mapped_opts(&[("2732x2048", "1440x1080")]);
+        let p = plan(&h, &o).unwrap();
+        assert_eq!((p.output.width, p.output.height), (2556, 1179));
+        assert_eq!((p.stream.width, p.stream.height), (2556, 1178));
+    }
+
+    #[test]
+    fn resolution_map_first_match_wins() {
+        let h = fixture!("ipad-pro-12.9");
+        let o = mapped_opts(&[("2732x2048", "1440x1080"), ("2732x2048", "1280x720")]);
+        assert_eq!(plan(&h, &o).unwrap().output.width, 1440);
+    }
+
+    #[test]
+    fn resolution_map_cli_values_parse() {
+        let maps = parse_resolution_maps(&[
+            "2732x2048=1440x1080".to_string(),
+            "2048x2732=1080x1440".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(maps.len(), 2);
+        assert_eq!(maps[0].native, Size { w: 2732, h: 2048 });
+        assert_eq!(maps[1].presentable, Size { w: 1080, h: 1440 });
+        assert!(parse_resolution_maps(&["2732x2048".to_string()]).is_err());
+        assert!(parse_resolution_maps(&["0x2048=1440x1080".to_string()]).is_err());
+        assert!(parse_resolution_maps(&["2732x2048=0x1080".to_string()]).is_err());
     }
 
     #[test]
@@ -839,6 +1010,7 @@ mod tests {
         let mut h = fixture!("ipad-pro-12.9");
         let o = DesktopOptions {
             scale: ScalePolicy::Passthrough,
+            resolution_map: Vec::new(),
             max_fps: Some(30.0),
         };
         assert_eq!(plan(&h, &o).unwrap().stream.fps, 30);
