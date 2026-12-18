@@ -111,6 +111,11 @@ enum Cmd {
         /// when its decoder advertises more (never above either).
         #[arg(long)]
         max_fps: Option<f32>,
+        /// Map the receiver's native pixels to the size the output is created
+        /// at, `NATIVEWxH=PRESENTABLExH` (repeatable, first match wins).
+        /// Overrides the config file's `resolution-map`.
+        #[arg(long, value_name = "NATIVEWxH=PRESENTABLExH")]
+        resolution_map: Vec<String>,
         /// Output scale: `passthrough` (the receiver's own scale), `mac`
         /// (2 for Retina-class panels, else 1, like the Mac sender) or a
         /// number [default: passthrough, or the config file's].
@@ -378,6 +383,7 @@ fn real_main() -> Result<i32> {
             name,
             bitrate_mbps,
             max_fps,
+            resolution_map,
             scale,
             threads,
             encoder,
@@ -397,6 +403,11 @@ fn real_main() -> Result<i32> {
                 scale,
                 bitrate_mbps,
                 workspace,
+                resolution_map: if resolution_map.is_empty() {
+                    None
+                } else {
+                    Some(desktop::parse_resolution_maps(&resolution_map)?)
+                },
             };
             let eff = cli.over(&config.defaults).over(&config::builtin());
             let to = to.or_else(|| {
@@ -427,6 +438,7 @@ fn real_main() -> Result<i32> {
                         bitrate_mbps: eff.bitrate_mbps.unwrap_or(20.0),
                         desktop: desktop::DesktopOptions {
                             scale: eff.scale.unwrap_or_default(),
+                            resolution_map: eff.resolution_map.clone().unwrap_or_default(),
                             max_fps: max_fps.or(config.max_fps),
                         },
                         threads: dev::threads_or_all(threads),

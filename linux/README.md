@@ -208,6 +208,7 @@ Useful `run` options:
 | `--cursor` | `auto` | `auto`, `video` (always paint the cursor into the video) or `off`; `--no-cursor` is `off`. `auto` sends the cursor separately when the receiver and desktop support it, which today means never on Hyprland |
 | `--capture` | `auto` | Screen-capture protocol on Hyprland and Sway: `auto`, `ext` or `wlr`. `auto` uses `wlr` on Hyprland before 0.57, whose `ext` capture can crash when a display disappears |
 | `--workspace` | next free one | Show this workspace (name or number) on the virtual display, keeping your focus where it is. Hyprland and Sway; ignored with a warning on KDE Plasma, GNOME and X11 |
+| `--resolution-map NATIVEWxH=PRESENTABLExH` | none | Repeatable map from the receiver's native pixels to the size the output is created at, e.g. `2732x2048=1440x1080`. Overrides the config file's `resolution-map`; unmatched sizes pass through |
 | `--backend` | detected | `hyprland`, `wlroots` (Sway), `kde`, `gnome`, `x11`, or `adopt` with `--output <name>` |
 
 `--instance <index|signature>` (any command) targets one of several running
@@ -249,9 +250,17 @@ encoder = "auto"         # "auto", "vaapi", "v4l2m2m", "x264" or "openh264"
 cursor = "auto"          # "auto", "video" or "off" (true/false: auto/off)
 capture = "auto"         # "auto", "ext" or "wlr"
 workspace = "8"          # Hyprland/Sway: show workspace 8 on the virtual display
+# Map the receiver's pixels to the size the output is created at, first match
+# wins; unmatched sizes pass through. Commented example: an iPad Pro 12.9 (M2)
+# at its native 2732x2048 shown as 1440x1080 (and the swapped orientation):
+# resolution-map = [
+#   { native = "2732x2048", presentable = "1440x1080" },
+#   { native = "2048x2732", presentable = "1080x1440" },
+# ]
 tailscale = true         # false: never try Tailscale peers when Bonjour finds nothing
 
-# Overrides for one receiver: position, scale, bitrate-mbps and workspace.
+# Overrides for one receiver: position, scale, bitrate-mbps, workspace and
+# resolution-map (which replaces the top-level list).
 [receiver."3F2A9C1E-..."]
 position = "auto-left"
 scale = 2

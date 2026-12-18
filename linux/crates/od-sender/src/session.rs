@@ -97,7 +97,11 @@ impl RunOptions {
             bitrate_mbps: eff.bitrate_mbps.unwrap_or(self.bitrate_mbps),
             desktop: DesktopOptions {
                 scale: eff.scale.unwrap_or(self.desktop.scale),
-                ..self.desktop
+                resolution_map: eff
+                    .resolution_map
+                    .clone()
+                    .unwrap_or_else(|| self.desktop.resolution_map.clone()),
+                ..self.desktop.clone()
             },
             ..self.clone()
         }

@@ -39,6 +39,7 @@ Each key works at the top of `sender.toml` and as a `run` option.
 | `cursor` | `auto` | `auto`, `video` or `off` (`true` / `false` mean `auto` / `off`) |
 | `capture` | `auto` | `auto`, `ext` or `wlr` |
 | `workspace` | next free one | Workspace name or number (Hyprland and Sway) |
+| `resolution-map` | none | `native`/`presentable` pixel sizes, e.g. `{ native = "2732x2048", presentable = "1440x1080" }`; first match wins, unmatched sizes pass through |
 
 Only on the command line:
 
@@ -49,6 +50,7 @@ Only on the command line:
 | `--output <name>` | Stream an existing output you created yourself instead of creating one (adopt mode) |
 | `--config <path>` | Use another config file instead of `~/.config/opendisplay/sender.toml` |
 | `--instance <id>` | Target one of several running Hyprland instances by index or signature, like `hyprctl -i` |
+| `--resolution-map NATIVEWxH=PRESENTABLExH` | Repeatable; map the receiver's native pixels to the size the output is created at, e.g. `--resolution-map 2732x2048=1440x1080`. Overrides the config file's `resolution-map` |
 
 ### to
 
@@ -113,12 +115,43 @@ Show this workspace (name or number) on the virtual display, keeping your
 focus where it is. Hyprland and Sway only; KDE Plasma and GNOME ignore it with
 a warning. Without it, the next free workspace is used.
 
+### resolution-map
+
+A list of pixel-size mappings, applied in order: the first entry whose
+`native` equals the receiver's panel size wins, and an unmatched size is
+passed through untouched (the default behaviour). Use it when the receiver
+reports a panel size that does not match the output the receiver is meant to
+show — a tablet in a scaled mode, for example.
+
+Each entry has a `native` size (the receiver's pixels, as it reports them) and
+a `presentable` size (the pixels the virtual output is created at):
+
+```toml
+resolution-map = [
+  { native = "2732x2048", presentable = "1440x1080" },
+  { native = "2048x2732", presentable = "1080x1440" },
+]
+```
+
+The pair above is the iPad Pro 12.9-inch (M2) at its native 2732x2048 shown as
+a 1440x1080 (or 1080x1440 when the receiver reports the swapped orientation).
+Both orientations are listed because the receiver may report either one; the
+entry that matches is used. Sizes are `WxH` and must be at least 2 pixels on
+each axis. A typo or an unparsable size is a config error, not a silent
+pass-through.
+
+`--resolution-map NATIVEWxH=PRESENTABLExH` on the command line repeats this
+and overrides the config file. Only one mapping per size can win; order is
+significant, so put the sizes you care about first.
+
 ## Per-receiver overrides
 
-A `[receiver."…"]` table overrides `position`, `scale`, `bitrate-mbps` and
-`workspace` for one receiver. Its name is matched against the receiver's id
-(shown by `od-sender list`; case does not matter), then its network name,
-then the device name it reports.
+A `[receiver."…"]` table overrides `position`, `scale`, `bitrate-mbps`,
+`workspace` and `resolution-map` for one receiver. Its name is matched against
+the receiver's id (shown by `od-sender list`; case does not matter), then its
+network name, then the device name it reports. A receiver's
+`resolution-map` replaces the top-level list (an empty list means passthrough
+for that receiver).
 
 ```toml
 [receiver."3F2A9C1E-..."]
@@ -171,8 +204,16 @@ encoder = "auto"         # "auto", "vaapi", "v4l2m2m", "x264" or "openh264"
 cursor = "auto"          # "auto", "video" or "off" (true/false: auto/off)
 capture = "auto"         # "auto", "ext" or "wlr"
 workspace = "8"          # Hyprland/Sway: show workspace 8 on the virtual display
+# Map the receiver's pixels to the size the output is created at, first match
+# wins; unmatched sizes pass through. The commented example is an iPad Pro
+# 12.9 (M2) at 2732x2048 shown as 1440x1080, plus the swapped orientation:
+# resolution-map = [
+#   { native = "2732x2048", presentable = "1440x1080" },
+#   { native = "2048x2732", presentable = "1080x1440" },
+# ]
 
-# Overrides for one receiver: position, scale, bitrate-mbps and workspace.
+# Overrides for one receiver: position, scale, bitrate-mbps, workspace and
+# resolution-map (which replaces the top-level list).
 [receiver."3F2A9C1E-..."]
 position = "auto-left"
 scale = 2

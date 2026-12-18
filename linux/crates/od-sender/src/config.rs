@@ -14,6 +14,10 @@
 //! cursor = "auto"            # auto | video | off; true = auto, false = off
 //! capture = "auto"           # auto | ext | wlr (auto: wlr on Hyprland < 0.57)
 //! tailscale = true           # false: never probe Tailscale peers (#409)
+//! resolution-map = [         # optional: map the receiver's pixels to the size
+//!   { native = "2732x2048",  # the output is created at; first match wins,
+//!     presentable = "1440x1080" },  # e.g. iPad Pro 12.9 (M2) 2732x2048 -> 1440x1080
+//! ]                         # unmatched sizes pass through unchanged
 //!
 //! [receiver."3F2A9C1E-..."]   # id (from `od-sender list`) or Bonjour name
 //! position = "auto-left"
@@ -30,7 +34,7 @@ use serde::Deserialize;
 
 use crate::backend::Position;
 use crate::backend::capture::CaptureChoice;
-use crate::desktop::ScalePolicy;
+use crate::desktop::{ResolutionMap, ScalePolicy};
 use crate::encoder;
 use crate::session::CursorMode;
 
@@ -79,6 +83,20 @@ struct RawOverride {
     scale: Option<ScaleValue>,
     bitrate_mbps: Option<f32>,
     workspace: Option<String>,
+    /// Native→output size mappings for this receiver; replaces the top
+    /// level's list. Empty = passthrough.
+    #[serde(default)]
+    resolution_map: Option<Vec<RawResolutionMap>>,
+}
+
+/// One entry of the top-level `resolution-map` array: the receiver's native
+/// pixel size (`native`) and the size the output is created at
+/// (`presentable`), both `WxH` strings.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct RawResolutionMap {
+    native: String,
+    presentable: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -94,6 +112,9 @@ struct RawConfig {
     capture: Option<String>,
     workspace: Option<String>,
     tailscale: Option<bool>,
+    /// Native→output size mappings, first match wins; absent = passthrough.
+    #[serde(default)]
+    resolution_map: Option<Vec<RawResolutionMap>>,
     #[serde(default)]
     receiver: BTreeMap<String, RawOverride>,
 }
@@ -106,6 +127,9 @@ pub struct Layer {
     pub bitrate_mbps: Option<f32>,
     /// Workspace to show on the virtual output (Hyprland, Sway).
     pub workspace: Option<String>,
+    /// Native→output size mappings for this layer; `None` = not set here, so
+    /// a higher layer's list wins. Empty = passthrough.
+    pub resolution_map: Option<Vec<ResolutionMap>>,
 }
 
 impl Layer {
@@ -116,6 +140,10 @@ impl Layer {
             scale: self.scale.or(below.scale),
             bitrate_mbps: self.bitrate_mbps.or(below.bitrate_mbps),
             workspace: self.workspace.clone().or_else(|| below.workspace.clone()),
+            resolution_map: self
+                .resolution_map
+                .clone()
+                .or_else(|| below.resolution_map.clone()),
         }
     }
 }
@@ -141,6 +169,7 @@ fn layer(
     scale: Option<ScaleValue>,
     bitrate: Option<f32>,
     workspace: Option<String>,
+    resolution_map: Option<Vec<RawResolutionMap>>,
 ) -> Result<Layer> {
     if workspace.as_deref().is_some_and(|w| w.trim().is_empty()) {
         anyhow::bail!("workspace: empty");
@@ -150,6 +179,17 @@ fn layer(
             anyhow::bail!("bitrate-mbps: {b} is not a positive number");
         }
     }
+    let resolution_map = resolution_map
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| {
+                    ResolutionMap::parse(&entry.native, &entry.presentable)
+                        .map_err(|m| anyhow!("resolution-map: {m}"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
     Ok(Layer {
         position: position
             .map(|p| p.parse())
@@ -158,6 +198,7 @@ fn layer(
         scale: scale.map(|s| s.policy()).transpose()?,
         bitrate_mbps: bitrate,
         workspace,
+        resolution_map,
     })
 }
 
@@ -166,8 +207,14 @@ impl Config {
         let raw: RawConfig = toml::from_str(text)?;
         let mut receivers = BTreeMap::new();
         for (key, o) in raw.receiver {
-            let l = layer(o.position, o.scale, o.bitrate_mbps, o.workspace)
-                .with_context(|| format!("[receiver.\"{key}\"]"))?;
+            let l = layer(
+                o.position,
+                o.scale,
+                o.bitrate_mbps,
+                o.workspace,
+                o.resolution_map,
+            )
+            .with_context(|| format!("[receiver.\"{key}\"]"))?;
             receivers.insert(key, l);
         }
         Ok(Config {
@@ -183,7 +230,13 @@ impl Config {
                 .map(|c| CaptureChoice::from_str(&c, true).map_err(|m| anyhow!("capture: {m}")))
                 .transpose()?,
             tailscale: raw.tailscale,
-            defaults: layer(raw.position, raw.scale, raw.bitrate_mbps, raw.workspace)?,
+            defaults: layer(
+                raw.position,
+                raw.scale,
+                raw.bitrate_mbps,
+                raw.workspace,
+                raw.resolution_map,
+            )?,
             receivers,
         })
     }
@@ -229,6 +282,7 @@ pub fn builtin() -> Layer {
         scale: Some(ScalePolicy::Passthrough),
         bitrate_mbps: Some(20.0),
         workspace: None,
+        resolution_map: None,
     }
 }
 
@@ -280,6 +334,7 @@ mod tests {
                 scale: Some(ScalePolicy::Mac),
                 bitrate_mbps: Some(25.0),
                 workspace: None,
+                resolution_map: None,
             }
         );
         let (_, phone) = c.receiver(&[Some("3f2a9c1e-aaaa")]).unwrap();
@@ -346,6 +401,67 @@ mod tests {
         assert_eq!(eff.scale, Some(ScalePolicy::Fixed(2.0))); // receiver
         let none = Layer::default().over(&Layer::default()).over(&builtin());
         assert_eq!(none, builtin());
+    }
+
+    #[test]
+    fn resolution_map_parses_and_precedes_layers() {
+        let c = Config::parse(
+            "resolution-map = [{ native = \"2732x2048\", presentable = \"1440x1080\" }]\n\
+             [receiver.\"iPad\"]\n\
+             resolution-map = [{ native = \"2048x2732\", presentable = \"1080x1440\" }]\n",
+        )
+        .unwrap();
+        let top = c.defaults.resolution_map.as_deref().unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(
+            top[0].native,
+            ResolutionMap::parse("2732x2048", "1440x1080")
+                .unwrap()
+                .native
+        );
+        let (_, ipad) = c.receiver(&[Some("iPad")]).unwrap();
+        let receiver = ipad.resolution_map.as_deref().unwrap();
+        assert_eq!(receiver.len(), 1);
+        assert_eq!(
+            receiver[0].native,
+            ResolutionMap::parse("2048x2732", "1080x1440")
+                .unwrap()
+                .native
+        );
+        // A higher layer's list replaces the lower one; an empty list means
+        // passthrough, not "fall back".
+        let cli = Layer {
+            resolution_map: Some(vec![ResolutionMap::parse("2732x2048", "1280x720").unwrap()]),
+            ..Layer::default()
+        };
+        let eff = cli.over(ipad).over(&c.defaults).over(&builtin());
+        assert_eq!(eff.resolution_map.as_ref().unwrap().len(), 1);
+        assert_eq!(
+            eff.resolution_map.as_ref().unwrap()[0].presentable,
+            ResolutionMap::parse("2732x2048", "1280x720")
+                .unwrap()
+                .presentable
+        );
+        let off = Config::parse(
+            "resolution-map = [{ native = \"2732x2048\", presentable = \"1440x1080\" }]\n\
+             [receiver.\"iPad\"]\nresolution-map = []\n",
+        )
+        .unwrap();
+        let (_, ipad) = off.receiver(&[Some("iPad")]).unwrap();
+        assert!(ipad.resolution_map.as_ref().unwrap().is_empty());
+        // No maps at all: None, so plan() passes everything through.
+        assert!(
+            Config::parse("to = \"iPhone\"")
+                .unwrap()
+                .defaults
+                .resolution_map
+                .is_none()
+        );
+        // Malformed entries are errors, not silence.
+        assert!(
+            Config::parse("resolution-map = [{ native = \"2732x2048\", presentable = \"1440\" }]")
+                .is_err()
+        );
     }
 
     #[test]
